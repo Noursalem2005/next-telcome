@@ -1,0 +1,3 @@
+SLA Policy for VIP Customers (e.g. Banks):
+If a network node is 'Congested', support agents are authorized to temporarily upgrade bandwidth up to 10 Gbps to prevent service failure.
+Penalty for downtime exceeding 1 hour: 50,000 EGP.

@@ -1,7 +1,0 @@
-mcp
-fastmcp
-pydantic
-langchain
-langchain-mcp-adapters
-langchain-anthropic
-sqlite3

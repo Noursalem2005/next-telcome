@@ -45,14 +45,35 @@ def get_customer_network_status(customer_id: int) -> str:
 # 4. Progress Tracking Tool: 
 @mcp.tool()
 async def run_network_diagnostic(node_id: int) -> str:
-    """Run a deep diagnostic on a network node. Takes a while to complete."""
-    print("Starting diagnostic...", file=sys.stderr)
+    """Run a deep diagnostic on a network node. 
+    Provide ONLY the exact integer ID of the node (e.g., 10). Do not use strings or placeholders.
+    """
+    print(f"Starting diagnostic for Node {node_id}...", file=sys.stderr)
     await asyncio.sleep(2)
     print("Analyzing packet loss (50% complete)...", file=sys.stderr)
     await asyncio.sleep(2)
     print("Checking fiber integrity (100% complete)...", file=sys.stderr)
     
-    return "Diagnostic complete: The node is severely congested due to high regional traffic."
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    
+    cursor.execute("SELECT status FROM network_nodes WHERE id = ?", (node_id,))
+    result = cursor.fetchone()
+    conn.close()
+
+    if not result:
+        return f"Diagnostic failed: Node {node_id} not found in the database."
+    
+    status = result[0]
+    
+    if status == 'Healthy':
+        return f"Diagnostic complete: Node {node_id} is operating optimally. No packet loss or physical damage detected."
+    elif status == 'Down':
+        return f"Diagnostic complete: CRITICAL ERROR! Node {node_id} has a physical fiber cut. Immediate maintenance dispatch required."
+    elif status == 'Congested':
+        return f"Diagnostic complete: Node {node_id} is severely congested due to high regional traffic. Consider bandwidth reallocation."
+    else:
+        return f"Diagnostic complete: Node {node_id} is currently in '{status}' state."
 
 # 5. Defensive Tool 2 with Elicitation 
 @mcp.tool()

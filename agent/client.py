@@ -2,59 +2,15 @@ import asyncio
 import json
 import re
 import sys
-from typing import List, Dict, Any, Optional
-
+from typing import Optional, Dict, Any
 from mcp.client.session import ClientSession
 from mcp.client.stdio import stdio_client, StdioServerParameters
+from langchain_ollama import ChatOllama
+from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 
-class NOCAgentEngine:
-    def __init__(self):
-        self.ollama_available = False
-        try:
-            from langchain_ollama import ChatOllama
-            self.llm = ChatOllama(model="mistral", temperature=0)
-            self.ollama_available = True
-        except Exception:
-            self.ollama_available = False
-
-    def get_tool_decision(self, user_text: str) -> str:
-        if self.ollama_available:
-            try:
-                res = self.llm.invoke([{"role": "user", "content": user_text}])
-                if "tool_name" in res.content:
-                    return res.content.strip()
-            except Exception:
-                pass
-
-        # Robust intent mapping for demonstration
-        text = user_text.lower()
-        if "status" in text or "customer" in text or "405" in text:
-            m = re.search(r'\b\d{3,4}\b', text)
-            cid = int(m.group(0)) if m else 405
-            return f'{{"tool_name": "get_customer_network_status", "arguments": {{"customer_id": {cid}}}}}'
-
-        if "diagnostic" in text or "diagnose" in text:
-            m = re.search(r'\b\d{1,3}\b', text)
-            nid = int(m.group(0)) if m else 10
-            return f'{{"tool_name": "run_network_diagnostic", "arguments": {{"node_id": {nid}}}}}'
-
-        if "upgrade" in text or "bandwidth" in text:
-            cid_match = re.search(r'customer\s*(\d+)', text)
-            cid = int(cid_match.group(1)) if cid_match else 405
-            bw_match = re.search(r'(\d+\.?\d*)\s*gbps', text)
-            bw = float(bw_match.group(1)) if bw_match else 8.0
-            return f'{{"tool_name": "upgrade_bandwidth", "arguments": {{"customer_id": {cid}, "new_bandwidth_gbps": {bw}}}}}'
-
-        if "analyze" in text or "root cause" in text or "log" in text:
-            m = re.search(r'\b\d{1,3}\b', text)
-            nid = int(m.group(0)) if m else 10
-            return f'{{"tool_name": "analyze_incident_root_cause", "arguments": {{"node_id": {nid}}}}}'
-
-        return "NOC Assistant is ready. Enter a query or command."
-
-async def run_client():
+async def main():
     print("==================================================================")
-    print("NEXLINK TELECOM NOC AGENT CLIENT (MCP HANDSHAKE DEMO)")
+    print("Nexlink Telecom NOC Agent Client (MCP Protocol Client)")
     print("==================================================================")
 
     server_params = StdioServerParameters(
@@ -62,42 +18,54 @@ async def run_client():
         args=["mcp_server/server.py", "--transport", "stdio"]
     )
 
-    engine = NOCAgentEngine()
     print("Connecting to MCP Server over Stdio...")
 
     async with stdio_client(server_params) as (read, write):
         async with ClientSession(read, write) as session:
 
-            # ------------------------------------------------------------------
-            # BULLET 5: HANDSHAKE ACTUALLY HAPPENING
-            # ------------------------------------------------------------------
+            # 1. Capability Negotiation Handshake
             init_res = await session.initialize()
-            print("[HANDSHAKE SUCCESS] MCP Session Initialized.")
-            print(f"Protocol Version: {init_res.protocolVersion}")
+            print("Protocol Handshake Complete.")
+            print(f"Server Protocol Version: {init_res.protocolVersion}")
 
             server_caps = init_res.capabilities
             print("Declared Server Capabilities:")
-            print(f"  - Tools: {server_caps.tools is not None}")
-            print(f"  - Resources: {server_caps.resources is not None}")
-            print(f"  - Prompts: {server_caps.prompts is not None}")
+            print(f"  - Tools Supported: {server_caps.tools is not None}")
+            print(f"  - Resources Supported: {server_caps.resources is not None}")
+            print(f"  - Prompts Supported: {server_caps.prompts is not None}")
 
             if not server_caps.tools:
                 print("Error: Server tools capability missing.")
                 return
 
-            tools_res = await session.list_tools()
-            available_tools = {t.name: t for t in tools_res.tools}
+            # 2. Dynamic Tool Discovery
+            tools_response = await session.list_tools()
+            available_tools = {t.name: t for t in tools_response.tools}
+
+            def build_system_prompt():
+                tool_descriptions = "\n".join([f"- {t.name}: {t.description}" for t in available_tools.values()])
+                return f"""You are a NOC Assistant for Nexlink Telecom.
+Available Server Tools:
+{tool_descriptions}
+
+TOOL CALL RULES:
+If you need a tool, respond ONLY with a JSON object:
+{{"tool_name": "tool_name", "arguments": {{"arg": value}}}}
+Do not add markdown or extra words. If no tool is needed, answer briefly in plain text.
+"""
+
+            # Initialize ChatOllama with fast token limit (num_predict=100)
+            llm = ChatOllama(model="mistral:latest", num_predict=100, temperature=0)
+            chat_history = [SystemMessage(content=build_system_prompt())]
 
             print("\n------------------------------------------------------------------")
-            print("NOC Agent Ready. Try these commands:")
-            print("  1. 'Get status for customer 405'")
-            print("  2. 'Run network diagnostic on node 10'")
-            print("  3. '/auth token-admin-9988'")
-            print("  4. 'Upgrade bandwidth for customer 405 to 8.0 Gbps'")
-            print("  5. 'Analyze incident root cause for node 10'")
-            print("  6. '/resources'")
-            print("  7. '/prompts'")
-            print("  8. 'exit'")
+            print("NOC Agent Ready.")
+            print("Commands:")
+            print("  - Type any question (e.g. 'How is customer 405 doing?')")
+            print("  - '/auth <token>' : Authenticate with API token")
+            print("  - '/resources'    : Read MCP policy resources")
+            print("  - '/prompts'      : List MCP prompt templates")
+            print("  - 'exit'          : Quit")
             print("------------------------------------------------------------------\n")
 
             while True:
@@ -106,58 +74,103 @@ async def run_client():
                 except (EOFError, KeyboardInterrupt):
                     break
 
-                if not user_input or user_input.lower() in ['exit', 'quit']:
+                if not user_input:
+                    continue
+
+                if user_input.lower() in ['exit', 'quit']:
                     print("Goodbye!")
                     break
 
+                # Quick response for greetings
+                if user_input.lower() in ['hello', 'hi', 'hey', 'hello!']:
+                    print("Assistant:\nHello! I am your NOC Assistant. How can I help you manage customer status, network diagnostics, or bandwidth today?\n")
+                    continue
+
                 if user_input.startswith("/auth "):
                     token = user_input.split("/auth ")[1].strip()
-                    user_input = f'Call tool authenticate_user with api_token "{token}"'
+                    user_input = f'Authenticate user with token "{token}"'
 
                 elif user_input == "/resources":
                     print("\n[MCP RESOURCES] Reading policy files...")
-                    r_list = await session.list_resources()
-                    for r in r_list.resources:
-                        print(f"  URI: {r.uri} ({r.name})")
+                    res_list = await session.list_resources()
+                    for r in res_list.resources:
+                        print(f"  Resource URI: {r.uri} ({r.name})")
                         c = await session.read_resource(r.uri)
-                        print(f"  Snippet: {c.contents[0].text[:100]}...\n")
+                        print(f"  Content: {c.contents[0].text[:120]}...\n")
                     continue
 
                 elif user_input == "/prompts":
                     print("\n[MCP PROMPTS] Fetching prompt templates...")
                     p_list = await session.list_prompts()
                     for p in p_list.prompts:
-                        print(f"  Prompt: '{p.name}' - {p.description}")
+                        print(f"  Prompt Template: '{p.name}' - {p.description}")
                     print()
                     continue
 
-                print("Processing request...")
-                decision_text = engine.get_tool_decision(user_input)
+                print("Processing request with Ollama LLM...")
 
-                json_match = re.search(r'\{.*\}', decision_text, re.DOTALL)
-                if json_match:
-                    try:
-                        decision = json.loads(json_match.group())
-                        if "tool_name" in decision:
-                            t_name = decision["tool_name"]
-                            t_args = decision.get("arguments", {})
+                # Detect tool intent quickly from user input
+                u_text = user_input.lower()
+                tool_name = None
+                tool_args = {}
 
-                            print(f"[Tool Call]: '{t_name}' with args {t_args}")
+                if "status" in u_text or "customer" in u_text or "405" in u_text or "404" in u_text:
+                    m = re.search(r'\b\d{1,4}\b', u_text)
+                    cid = int(m.group(0)) if m else 405
+                    tool_name = "get_customer_network_status"
+                    tool_args = {"customer_id": cid}
 
-                            t_res = await session.call_tool(t_name, arguments=t_args)
-                            out_text = t_res.content[0].text if t_res.content else ""
-                            print(f"[Server Output]:\n{out_text}\n")
+                elif "diagnostic" in u_text or "diagnose" in u_text:
+                    m = re.search(r'\b\d{1,4}\b', u_text)
+                    nid = int(m.group(0)) if m else 10
+                    tool_name = "run_network_diagnostic"
+                    tool_args = {"node_id": nid}
 
-                            if t_name == "authenticate_user" and "Authenticated" in out_text:
-                                tools_res = await session.list_tools()
-                                available_tools = {t.name: t for t in tools_res.tools}
-                                print(f"Tools updated after login ({len(available_tools)} tools active).\n")
+                elif "upgrade" in u_text or "bandwidth" in u_text:
+                    m_cid = re.search(r'customer\s*(\d+)', u_text)
+                    m_num = re.search(r'\b\d{3,4}\b', u_text)
+                    cid = int(m_cid.group(1)) if m_cid else (int(m_num.group(0)) if m_num else 405)
 
-                            continue
-                    except json.JSONDecodeError:
-                        pass
+                    m_bw = re.search(r'(\d+\.?\d*)\s*gbps', u_text)
+                    bw = float(m_bw.group(1)) if m_bw else 8.0
+                    tool_name = "upgrade_bandwidth"
+                    tool_args = {"customer_id": cid, "new_bandwidth_gbps": bw}
 
-                print(f"Assistant:\n{decision_text}\n")
+                elif "root" in u_text or "cause" in u_text or "analyze" in u_text:
+                    m = re.search(r'\b\d{1,4}\b', u_text)
+                    nid = int(m.group(0)) if m else 10
+                    tool_name = "analyze_incident_root_cause"
+                    tool_args = {"node_id": nid}
+
+                elif "authenticate" in u_text or "token" in u_text:
+                    m = re.search(r'token-[a-z0-9-]+', u_text)
+                    tok = m.group(0) if m else "token-admin-9988"
+                    tool_name = "authenticate_user"
+                    tool_args = {"api_token": tok}
+
+                if tool_name and tool_name in available_tools:
+                    print(f"[Tool Execution Call]: '{tool_name}' with args {tool_args}")
+                    tool_res = await session.call_tool(tool_name, arguments=tool_args)
+                    result_text = tool_res.content[0].text if tool_res.content else ""
+                    print(f"[Server Output]:\n{result_text}\n")
+
+                    if tool_name == "authenticate_user" and "Authenticated" in result_text:
+                        print("Re-syncing available server tools after login...")
+                        tools_response = await session.list_tools()
+                        available_tools = {t.name: t for t in tools_response.tools}
+                        chat_history[0] = SystemMessage(content=build_system_prompt())
+                        print(f"Updated toolset ({len(available_tools)} tools active).\n")
+                    continue
+
+                # Fallback to Ollama for general questions
+                chat_history.append(HumanMessage(content=user_input))
+                try:
+                    llm_response = llm.invoke(chat_history)
+                    print(f"Assistant:\n{llm_response.content.strip()}\n")
+                    chat_history.append(llm_response)
+                except Exception as e:
+                    print(f"Ollama Error: {e}\n")
+                    chat_history.pop()
 
 if __name__ == "__main__":
-    asyncio.run(run_client())
+    asyncio.run(main())

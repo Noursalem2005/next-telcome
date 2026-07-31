@@ -144,11 +144,7 @@ async def run_client():
 
                             print(f"[Tool Call]: '{t_name}' with args {t_args}")
 
-                            def on_progress(prog, tot):
-                                pct = int((prog / tot) * 100)
-                                print(f"[MCP PROGRESS] Step {int(prog)}/{int(tot)} ({pct}%)")
-
-                            t_res = await session.call_tool(t_name, arguments=t_args, on_progress=on_progress)
+                            t_res = await session.call_tool(t_name, arguments=t_args)
                             out_text = t_res.content[0].text if t_res.content else ""
                             print(f"[Server Output]:\n{out_text}\n")
 

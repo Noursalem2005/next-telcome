@@ -3,7 +3,6 @@ import os
 import sqlite3
 import argparse
 from typing import Dict, Any
-from pydantic import BaseModel, Field, ConfigDict
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.types import PromptMessage, TextContent
 
@@ -18,27 +17,6 @@ active_session: Dict[str, Any] = {
     "role": "Guest",
     "token": None
 }
-
-class AuthenticateInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    api_token: str = Field(..., description="API token for user authentication.")
-
-class GetCustomerStatusInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    customer_id: int = Field(..., ge=1, le=9999, description="Customer ID integer.")
-
-class RunDiagnosticInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    node_id: int = Field(..., ge=1, le=999, description="Node ID integer.")
-
-class UpgradeBandwidthInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    customer_id: int = Field(..., ge=1, le=9999, description="Customer ID.")
-    new_bandwidth_gbps: float = Field(..., gt=0.0, le=100.0, description="Target bandwidth in Gbps.")
-
-class AnalyzeIncidentInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    node_id: int = Field(..., ge=1, le=999, description="Node ID integer.")
 
 @mcp.resource("file://policies/sla_policy.txt")
 def get_sla_policy() -> str:
@@ -61,10 +39,11 @@ def draft_incident_report(incident_id: int, node_id: int) -> str:
     return f"Draft report for Incident #{incident_id} on Node #{node_id} including summary, impact, and actions."
 
 @mcp.tool()
-async def authenticate_user(params: AuthenticateInput, ctx: Context) -> str:
+async def authenticate_user(api_token: str, ctx: Context) -> str:
+    """Authenticate user with API token."""
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    cur.execute("SELECT id, username, role FROM users WHERE api_token = ?", (params.api_token,))
+    cur.execute("SELECT id, username, role FROM users WHERE api_token = ?", (api_token,))
     row = cur.fetchone()
     conn.close()
 
@@ -84,7 +63,11 @@ async def authenticate_user(params: AuthenticateInput, ctx: Context) -> str:
     return f"Authenticated as {active_session['username']} ({active_session['role']})."
 
 @mcp.tool()
-def get_customer_network_status(params: GetCustomerStatusInput) -> str:
+def get_customer_network_status(customer_id: int) -> str:
+    """Get customer network status and bandwidth."""
+    if customer_id <= 0:
+        return "Validation Error: customer_id must be a positive integer."
+
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("""
@@ -93,24 +76,28 @@ def get_customer_network_status(params: GetCustomerStatusInput) -> str:
         JOIN services s ON c.id = s.customer_id
         JOIN network_nodes n ON s.node_id = n.id
         WHERE c.id = ?
-    """, (params.customer_id,))
+    """, (customer_id,))
     res = cur.fetchone()
     conn.close()
 
     if not res:
-        return f"Customer {params.customer_id} not found."
+        return f"Customer {customer_id} not found."
     return f"Customer: {res[0]}, SLA: {res[1]}, Node #{res[2]} ({res[3]}), Status: {res[4]}, Bandwidth: {res[5]} Gbps"
 
 @mcp.tool()
-async def run_network_diagnostic(params: RunDiagnosticInput, ctx: Context) -> str:
+async def run_network_diagnostic(node_id: int, ctx: Context) -> str:
+    """Run diagnostic on a node."""
+    if node_id <= 0:
+        return "Validation Error: node_id must be positive."
+
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    cur.execute("SELECT name, status, current_load_gbps, max_capacity_gbps FROM network_nodes WHERE id = ?", (params.node_id,))
+    cur.execute("SELECT name, status, current_load_gbps, max_capacity_gbps FROM network_nodes WHERE id = ?", (node_id,))
     row = cur.fetchone()
     conn.close()
 
     if not row:
-        return f"Node {params.node_id} not found."
+        return f"Node {node_id} not found."
 
     for step in range(1, 5):
         if ctx:
@@ -119,27 +106,31 @@ async def run_network_diagnostic(params: RunDiagnosticInput, ctx: Context) -> st
 
     name, status, load, capacity = row
     pct = round((load / capacity) * 100, 1)
-    return f"Diagnostic Node #{params.node_id} ({name}): Status={status}, Load={load}/{capacity} Gbps ({pct}%)."
+    return f"Diagnostic Node #{node_id} ({name}): Status={status}, Load={load}/{capacity} Gbps ({pct}%)."
 
 @mcp.tool()
-async def upgrade_bandwidth(params: UpgradeBandwidthInput, ctx: Context) -> str:
+async def upgrade_bandwidth(customer_id: int, new_bandwidth_gbps: float, ctx: Context) -> str:
+    """Upgrade customer bandwidth."""
+    if customer_id <= 0 or new_bandwidth_gbps <= 0:
+        return "Validation Error: ID and bandwidth must be positive numbers."
+
     if active_session["role"] not in ["NOC_Admin", "NOC_Engineer"]:
         return "Auth error: NOC_Admin role required."
 
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    cur.execute("SELECT c.name, c.sla_tier, s.allocated_bandwidth_gbps FROM customers c JOIN services s ON c.id = s.customer_id WHERE c.id = ?", (params.customer_id,))
+    cur.execute("SELECT c.name, c.sla_tier, s.allocated_bandwidth_gbps FROM customers c JOIN services s ON c.id = s.customer_id WHERE c.id = ?", (customer_id,))
     row = cur.fetchone()
 
     if not row:
         conn.close()
-        return f"Customer {params.customer_id} not found."
+        return f"Customer {customer_id} not found."
 
     cust_name, sla_tier, old_bw = row
-    needs_approval = (params.new_bandwidth_gbps > 3.0 or sla_tier == "VIP")
+    needs_approval = (new_bandwidth_gbps > 3.0 or sla_tier == "VIP")
 
     if needs_approval and ctx and ctx.session:
-        msg = f"Approve upgrade for {cust_name} ({sla_tier}) from {old_bw} to {params.new_bandwidth_gbps} Gbps? (yes/no)"
+        msg = f"Approve upgrade for {cust_name} ({sla_tier}) from {old_bw} to {new_bandwidth_gbps} Gbps? (yes/no)"
         try:
             res = await ctx.elicit(message=msg)
             if not res or res.lower().strip() not in ["yes", "y"]:
@@ -148,23 +139,27 @@ async def upgrade_bandwidth(params: UpgradeBandwidthInput, ctx: Context) -> str:
         except Exception:
             pass
 
-    cur.execute("UPDATE services SET allocated_bandwidth_gbps = ? WHERE customer_id = ?", (params.new_bandwidth_gbps, params.customer_id))
+    cur.execute("UPDATE services SET allocated_bandwidth_gbps = ? WHERE customer_id = ?", (new_bandwidth_gbps, customer_id))
     cur.execute("INSERT INTO audit_logs (user_id, action, details) VALUES (?, ?, ?)",
-                (active_session["user_id"], "UPGRADE_BANDWIDTH", f"Customer {params.customer_id} set to {params.new_bandwidth_gbps} Gbps"))
+                (active_session["user_id"], "UPGRADE_BANDWIDTH", f"Customer {customer_id} set to {new_bandwidth_gbps} Gbps"))
     conn.commit()
     conn.close()
-    return f"Upgraded {cust_name} bandwidth from {old_bw} to {params.new_bandwidth_gbps} Gbps."
+    return f"Upgraded {cust_name} bandwidth from {old_bw} to {new_bandwidth_gbps} Gbps."
 
 @mcp.tool()
-async def analyze_incident_root_cause(params: AnalyzeIncidentInput, ctx: Context) -> str:
+async def analyze_incident_root_cause(node_id: int, ctx: Context) -> str:
+    """Analyze incident root cause for node."""
+    if node_id <= 0:
+        return "Validation Error: node_id must be positive."
+
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    cur.execute("SELECT name, type, status, current_load_gbps FROM network_nodes WHERE id = ?", (params.node_id,))
+    cur.execute("SELECT name, type, status, current_load_gbps FROM network_nodes WHERE id = ?", (node_id,))
     row = cur.fetchone()
     conn.close()
 
     if not row:
-        return f"Node {params.node_id} not found."
+        return f"Node {node_id} not found."
 
     analysis = "Optical signal attenuation detected. Physical fiber inspection recommended."
     if ctx and ctx.session:
@@ -179,7 +174,7 @@ async def analyze_incident_root_cause(params: AnalyzeIncidentInput, ctx: Context
         except Exception:
             pass
 
-    return f"Root Cause Analysis for Node #{params.node_id}: {analysis}"
+    return f"Root Cause Analysis for Node #{node_id}: {analysis}"
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
